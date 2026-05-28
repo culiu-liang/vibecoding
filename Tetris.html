@@ -1,0 +1,681 @@
+<!-- 
+  INSTRUCTIONS:
+  1. Save this file as `index.html`.
+  2. Serve via a local HTTP server (e.g., `python -m http.server 8080`, `npx serve`, or VS Code Live Server).
+     *Direct file:// opening will block webcam access due to browser security policies.*
+  3. Allow webcam permissions when prompted.
+  4. Hand Controls: 
+     - LEFT HAND (X): Move horizontally to guide piece left/right
+     - RIGHT HAND (Y): Move downward to accelerate drop speed
+     - ROTATE: Pinch (thumb+index) OR make a FIST with either hand (0.5s cooldown)
+  5. Keyboard fallback: ← → move | ↑ rotate | ↓/Space drop | P pause
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>AR Hand-Controlled Tetris</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { 
+      width: 100%; height: 100%; 
+      background: #0a0f19; 
+      overflow: hidden; 
+      font-family: 'Segoe UI', monospace, sans-serif; 
+      user-select: none;
+      touch-action: none;
+    }
+    #gameContainer {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: linear-gradient(135deg, #0a0f19 0%, #1a2332 100%);
+    }
+    canvas { display: block; max-width: 100vw; max-height: 100vh; image-rendering: pixelated; }
+    
+    #ui { 
+      position: absolute; top: 10px; right: 10px; color: #0f0; font-size: 14px; text-align: right; 
+      text-shadow: 0 0 5px #0f0; pointer-events: none; z-index: 10;
+      background: rgba(0,0,0,0.5); padding: 8px 12px; border-radius: 8px; border: 1px solid #0f04;
+    }
+    #ui .label { opacity: 0.7; font-size: 11px; }
+    #ui .val { font-size: 18px; font-weight: bold; }
+    #nextCanvas { border: 1px solid #0f04; background: rgba(0,0,0,0.4); margin-top: 6px; }
+    
+    #status { position: absolute; top: 10px; left: 10px; color: #fff; z-index: 10; pointer-events: none; }
+    #status div { 
+      background: rgba(0,0,0,0.6); padding: 6px 10px; border-radius: 6px; margin-bottom: 4px; 
+      backdrop-filter: blur(4px); border: 1px solid #fff3; font-size: 12px; 
+    }
+    
+    #overlay { 
+      position: absolute; inset: 0; display: none; flex-direction: column; 
+      align-items: center; justify-content: center; background: rgba(0,0,0,0.85); z-index: 20; 
+    }
+    #overlay h1 { color: #fff; font-size: 28px; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 2px; }
+    #overlay p { color: #aaa; margin-bottom: 15px; max-width: 90%; text-align: center; font-size: 13px; }
+    button { 
+      padding: 10px 24px; font-size: 16px; background: #0f0; border: none; border-radius: 6px; 
+      cursor: pointer; font-weight: bold; box-shadow: 0 0 15px #0f08; color: #000; 
+    }
+    button:hover { background: #0c0; }
+    .error-box { color: #ff5555; background: rgba(30,0,0,0.7); border: 1px solid #ff555555; }
+    
+    #controls { 
+      position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); 
+      color: #888; font-size: 11px; text-align: center; pointer-events: none;
+      background: rgba(0,0,0,0.5); padding: 5px 12px; border-radius: 4px; line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <div id="gameContainer">
+    <video id="webcam" autoplay playsinline muted style="display:none;"></video>
+    <canvas id="gameCanvas"></canvas>
+  </div>
+
+  <div id="status">
+    <div id="camStatus">📡 Initializing...</div>
+    <div id="trackStatus">🖐 Loading tracker...</div>
+  </div>
+
+  <div id="ui">
+    <div><span class="label">SCORE</span><br><span id="scoreVal" class="val">0</span></div>
+    <div style="margin-top:8px;"><span class="label">LEVEL</span><br><span id="levelVal" class="val">1</span></div>
+    <div style="margin-top:8px;"><span class="label">LINES</span><br><span id="linesVal" class="val">0</span></div>
+    <div style="margin-top:8px;"><span class="label">NEXT</span><br><canvas id="nextCanvas" width="80" height="80"></canvas></div>
+  </div>
+
+  <div id="overlay">
+    <h1 id="msgTitle">LOADING</h1>
+    <p id="msgSub">Initializing hand tracking model...</p>
+    <button id="actionBtn" onclick="window.Game?.togglePause()">RESUME</button>
+  </div>
+  
+  <div id="controls">
+    ⌨️ ← → move | ↑ rotate | ↓/Space drop | P pause<br>
+    ✋ L-hand X=move | R-hand Y=drop speed | Pinch/Fist=rotate
+  </div>
+
+  <!-- MediaPipe Tasks Vision API -->
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm';
+
+    // ================= CONFIGURATION =================
+    const COLS = 10, ROWS = 20;
+    const BLOCK_SIZE = 30;
+    const PIECES = {
+      I: { shape: [[1,1,1,1]], color: '#00f0f0' },
+      O: { shape: [[1,1],[1,1]], color: '#f0f000' },
+      T: { shape: [[0,1,0],[1,1,1]], color: '#a000f0' },
+      S: { shape: [[0,1,1],[1,1,0]], color: '#00f000' },
+      Z: { shape: [[1,1,0],[0,1,1]], color: '#f00000' },
+      J: { shape: [[1,0,0],[1,1,1]], color: '#0000f0' },
+      L: { shape: [[0,0,1],[1,1,1]], color: '#f0a000' }
+    };
+    const PIECE_TYPES = Object.keys(PIECES);
+    const BASE_DROP_INTERVAL = 1000;
+    const MIN_DROP_INTERVAL = 80;
+    const ROTATE_COOLDOWN = 500;
+    const PINCH_THRESH = 0.05;
+    const EMA_ALPHA = 0.25;
+    const MAX_DT = 100;
+
+    // ================= STATE MANAGEMENT =================
+    const state = {
+      board: Array.from({ length: ROWS }, () => Array(COLS).fill(0)),
+      bag: [],
+      current: { type: null, x: 0, y: 0, rot: 0, shape: null, color: null },
+      nextType: null,
+      score: 0, level: 1, lines: 0,
+      status: 'loading',
+      lastFrameTime: 0,
+      dropTimer: 0,
+      lastRotateTime: 0,
+      dropIntervalTarget: BASE_DROP_INTERVAL,
+      gameScale: 1,
+      gridX: 0, gridY: 0, blockW: 0, blockH: 0
+    };
+
+    const hands = {
+      left:  { rawX:0, rawY:0, sX:0.5, sY:0.5, pX:0.5, pY:0.5, pinch:false, isFist:false, time:0, active:false },
+      right: { rawX:0, rawY:0, sX:0.5, sY:0.5, pX:0.5, pY:0.5, pinch:false, isFist:false, time:0, active:false }
+    };
+
+    // Canvas & Video
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    const nextCanvas = document.getElementById('nextCanvas');
+    const nextCtx = nextCanvas.getContext('2d');
+    const video = document.getElementById('webcam');
+    const overlay = document.getElementById('overlay');
+    const camStatus = document.getElementById('camStatus');
+    const trackStatus = document.getElementById('trackStatus');
+    let handLandmarker = null;
+    let lastDetectTime = 0;
+    let detectInterval = 100;
+
+    // ================= TETRIS ENGINE =================
+    const Engine = {
+      initBag() { state.bag = [...PIECE_TYPES].sort(() => Math.random() - 0.5); },
+      nextPieceType() {
+        if (state.bag.length === 0) this.initBag();
+        return state.bag.pop();
+      },
+      getRotatedShape(type, rotation) {
+        let m = PIECES[type].shape.map(r => [...r]);
+        for (let r = 0; r < (rotation % 4); r++) {
+          const h = m.length, w = m[0].length;
+          const newM = Array.from({ length: w }, () => Array(h).fill(0));
+          for (let i = 0; i < h; i++)
+            for (let j = 0; j < w; j++) newM[j][h - 1 - i] = m[i][j];
+          m = newM;
+        }
+        return m;
+      },
+      spawn() {
+        if (!state.nextType) state.nextType = this.nextPieceType();
+        state.current.type = state.nextType;
+        state.current.color = PIECES[state.nextType].color;
+        state.current.rot = 0;
+        state.current.shape = this.getRotatedShape(state.nextType, 0);
+        state.current.x = Math.floor((COLS - state.current.shape[0].length) / 2);
+        state.current.y = 0;
+        state.nextType = this.nextPieceType();
+        this.drawNextPiece();
+        if (this.collides(state.current.shape, state.current.x, state.current.y)) {
+          Game.setGameOver();
+        }
+      },
+      collides(shape, px, py) {
+        const h = shape.length, w = shape[0].length;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            if (shape[y][x]) {
+              const bx = px + x, by = py + y;
+              if (bx < 0 || bx >= COLS || by >= ROWS || (by >= 0 && state.board[by][bx])) return true;
+            }
+          }
+        }
+        return false;
+      },
+      rotate() {
+        const now = performance.now();
+        if (now - state.lastRotateTime < ROTATE_COOLDOWN) return;
+        const newRot = (state.current.rot + 1) % 4;
+        const newShape = this.getRotatedShape(state.current.type, newRot);
+        const kicks = [0, -1, 1, -2, 2];
+        for (let k of kicks) {
+          if (!this.collides(newShape, state.current.x + k, state.current.y)) {
+            state.current.x += k;
+            state.current.shape = newShape;
+            state.current.rot = newRot;
+            state.lastRotateTime = now;
+            return;
+          }
+        }
+      },
+      move(dx) {
+        const nx = state.current.x + dx;
+        if (!this.collides(state.current.shape, nx, state.current.y)) {
+          state.current.x = nx;
+          return true;
+        }
+        return false;
+      },
+      drop() {
+        state.current.y++;
+        if (this.collides(state.current.shape, state.current.x, state.current.y)) {
+          state.current.y--;
+          this.lockPiece();
+        }
+      },
+      hardDrop() {
+        while (!this.collides(state.current.shape, state.current.x, state.current.y + 1)) state.current.y++;
+        this.lockPiece();
+      },
+      lockPiece() {
+        const { shape, x, y, color } = state.current;
+        for (let r = 0; r < shape.length; r++)
+          for (let c = 0; c < shape[0].length; c++)
+            if (shape[r][c] && y + r >= 0) state.board[y + r][x + c] = color;
+        this.clearLines();
+        this.spawn();
+      },
+      clearLines() {
+        let cleared = 0;
+        for (let y = ROWS - 1; y >= 0; y--) {
+          if (state.board[y].every(cell => cell !== 0)) {
+            state.board.splice(y, 1);
+            state.board.unshift(Array(COLS).fill(0));
+            cleared++;
+            y++;
+          }
+        }
+        if (cleared > 0) {
+          const pts = [0, 100, 300, 500, 800][cleared] * state.level;
+          state.score += pts;
+          state.lines += cleared;
+          state.level = Math.floor(state.lines / 10) + 1;
+          Game.updateUI();
+        }
+      },
+      drawNextPiece() {
+        nextCtx.clearRect(0, 0, nextCanvas.width, nextCanvas.height);
+        const shape = PIECES[state.nextType].shape;
+        const cell = 18;
+        const w = shape[0].length * cell, h = shape.length * cell;
+        const ox = (nextCanvas.width - w) / 2, oy = (nextCanvas.height - h) / 2;
+        nextCtx.fillStyle = PIECES[state.nextType].color;
+        nextCtx.shadowColor = nextCtx.fillStyle; nextCtx.shadowBlur = 8;
+        for (let y = 0; y < shape.length; y++)
+          for (let x = 0; x < shape[0].length; x++)
+            if (shape[y][x]) nextCtx.fillRect(ox + x * cell + 1, oy + y * cell + 1, cell - 2, cell - 2);
+        nextCtx.shadowBlur = 0;
+      },
+      calculateDropInterval(dy) {
+        const accel = Math.max(0, dy * 3000);
+        return Math.max(MIN_DROP_INTERVAL, BASE_DROP_INTERVAL / state.level - accel);
+      }
+    };
+
+    // ================= GESTURE DETECTION =================
+    function detectPinch(lm) {
+      return Math.hypot(lm[8].x - lm[4].x, lm[8].y - lm[4].y) < PINCH_THRESH;
+    }
+
+    function detectFist(lm) {
+      // Reference: distance from wrist(0) to middle MCP(9)
+      const wrist = lm[0];
+      const refDist = Math.hypot(lm[9].x - wrist.x, lm[9].y - wrist.y);
+      if (refDist < 0.01) return false; // Safety
+      
+      const threshold = refDist * 1.15;
+      return Math.hypot(lm[8].x - wrist.x, lm[8].y - wrist.y) < threshold &&
+             Math.hypot(lm[12].x - wrist.x, lm[12].y - wrist.y) < threshold &&
+             Math.hypot(lm[16].x - wrist.x, lm[16].y - wrist.y) < threshold &&
+             Math.hypot(lm[20].x - wrist.x, lm[20].y - wrist.y) < threshold;
+    }
+
+    // ================= INPUT MAPPING =================
+    function processHands() {
+      if (state.status !== 'playing') return;
+      const L = hands.left, R = hands.right;
+
+      // Left hand: horizontal movement
+      if (L.active) {
+        const mirroredX = 1 - L.rawX;
+        L.sX = mirroredX * EMA_ALPHA + L.sX * (1 - EMA_ALPHA);
+        const targetCol = Math.round(L.sX * (COLS - 1));
+        const diff = targetCol - state.current.x;
+        if (diff > 0) Engine.move(1);
+        else if (diff < 0) Engine.move(-1);
+      }
+
+      // Right hand: drop speed control
+      if (R.active) {
+        R.sY = R.rawY * EMA_ALPHA + R.sY * (1 - EMA_ALPHA);
+        const dy = Math.max(0, R.sY - R.pY);
+        state.dropIntervalTarget = Engine.calculateDropInterval(dy);
+      } else {
+        state.dropIntervalTarget = BASE_DROP_INTERVAL / state.level;
+      }
+
+      // Rotation: Pinch OR Fist on either hand
+      const now = performance.now();
+      const wantsRotate = (L.active && (L.pinch || L.isFist)) || (R.active && (R.pinch || R.isFist));
+      if (wantsRotate && now - state.lastRotateTime > ROTATE_COOLDOWN) {
+        Engine.rotate();
+      }
+    }
+
+    document.addEventListener('keydown', e => {
+      if (state.status === 'loading') return;
+      if (e.code === 'Space' || e.code === 'ArrowDown') { 
+        e.preventDefault();
+        if (state.status === 'gameover') { Game.reset(); return; }
+        if (state.status === 'paused') { Game.togglePause(); return; }
+        Engine.hardDrop();
+        return; 
+      }
+      if (e.code === 'KeyP' || e.code === 'Escape') { e.preventDefault(); Game.togglePause(); return; }
+      if (state.status !== 'playing') return;
+      switch (e.code) {
+        case 'ArrowLeft': Engine.move(-1); break;
+        case 'ArrowRight': Engine.move(1); break;
+        case 'ArrowUp': Engine.rotate(); break;
+      }
+      e.preventDefault();
+    });
+
+    // ================= MEDIAPIPE SETUP =================
+    async function initHandLandmarker() {
+      trackStatus.textContent = '🔄 Loading model...';
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+      
+      trackStatus.textContent = '✅ Ready';
+      return true;
+    }
+
+    function detectHands() {
+      if (!handLandmarker || video.readyState < 2) return;
+      const now = performance.now();
+      if (now - lastDetectTime < detectInterval) return;
+      lastDetectTime = now;
+      
+      try {
+        const results = handLandmarker.detectForVideo(video, now);
+        trackStatus.textContent = results.landmarks?.length 
+          ? `🖐 ${results.landmarks.length} hand(s)` 
+          : '⏳ Waiting...';
+        
+        hands.left.active = false;
+        hands.right.active = false;
+        
+        if (results.landmarks && results.handednesses) {
+          for (let i = 0; i < results.landmarks.length; i++) {
+            const lm = results.landmarks[i];
+            const isLeft = results.handednesses[i][0].categoryName === 'Left';
+            const hand = isLeft ? hands.left : hands.right;
+            hand.active = true;
+            
+            const wrist = lm[0], idx = lm[8], thumb = lm[4];
+            hand.pX = hand.rawX; hand.pY = hand.rawY;
+            hand.rawX = wrist.x; hand.rawY = wrist.y;
+            hand.time = now;
+            
+            hand.pinch = detectPinch(lm);
+            hand.isFist = detectFist(lm);
+          }
+        }
+      } catch (e) { console.warn('Detect error:', e); }
+    }
+
+    async function initMedia() {
+      try {
+        camStatus.textContent = '📡 Requesting camera...';
+        const stream = await navigator.mediaDevices.getUserMedia({ 
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' } 
+        });
+        video.srcObject = stream;
+        await video.play();
+        camStatus.textContent = '📡 Active';
+        
+        await initHandLandmarker();
+        requestAnimationFrame(detectLoop);
+        
+      } catch (err) {
+        console.error('Init error:', err);
+        camStatus.textContent = '⚠️ Camera unavailable';
+        camStatus.classList.add('error-box');
+        trackStatus.textContent = '⌨️ Keyboard mode';
+        state.status = 'paused';
+        Game.showOverlay('CAMERA', 'Allow camera for hand controls, or use keyboard arrows + Space.');
+      }
+    }
+
+    function detectLoop() {
+      detectHands();
+      if (state.status !== 'gameover') requestAnimationFrame(detectLoop);
+    }
+
+    // ================= RENDERING & RESPONSIVE LAYOUT =================
+    function calculateLayout() {
+      const container = document.getElementById('gameContainer');
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      
+      const totalW = COLS + 2;
+      const totalH = ROWS + 2;
+      const scaleX = cw / (totalW * BLOCK_SIZE);
+      const scaleY = ch / (totalH * BLOCK_SIZE);
+      state.gameScale = Math.min(scaleX, scaleY, 2);
+      
+      state.blockW = Math.floor(BLOCK_SIZE * state.gameScale);
+      state.blockH = state.blockW;
+      
+      const gridPixelW = COLS * state.blockW;
+      const gridPixelH = ROWS * state.blockH;
+      state.gridX = Math.floor((cw - gridPixelW) / 2);
+      state.gridY = Math.floor((ch - gridPixelH) / 2);
+      
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+
+    window.addEventListener('resize', () => {
+      calculateLayout();
+      Engine.drawNextPiece();
+    });
+
+    function drawBlock(x, y, color, alpha = 1, isGhost = false) {
+      const px = state.gridX + x * state.blockW;
+      const py = state.gridY + y * state.blockH;
+      const bw = state.blockW, bh = state.blockH;
+      
+      ctx.globalAlpha = alpha;
+      if (!isGhost) {
+        ctx.fillStyle = color;
+        ctx.shadowColor = color; ctx.shadowBlur = Math.max(4, state.blockW * 0.15);
+        ctx.fillRect(px + 1, py + 1, bw - 2, bh - 2);
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = 'rgba(255,255,255,0.3)';
+        ctx.fillRect(px + 3, py + 3, bw - 6, bh - 6);
+      } else {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(1, state.blockW * 0.08);
+        ctx.strokeRect(px + 2, py + 2, bw - 4, bh - 4);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawCursor(x, y, label, active, isFist, isPinch) {
+      const px = x * canvas.width, py = y * canvas.height;
+      const r = Math.max(6, state.blockW * 0.25);
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fillStyle = active ? (label === 'L' ? '#00aaff' : '#ff5500') : '#444';
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      
+      // Draw gesture indicator ring
+      if (active) {
+        ctx.beginPath();
+        ctx.arc(px, py, r + 4, 0, Math.PI * 2);
+        ctx.strokeStyle = (isFist || isPinch) ? '#0f0' : '#fff8';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+      
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(label, px - 4, py - r - 6);
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        const vidA = video.videoWidth / video.videoHeight;
+        const canA = canvas.width / canvas.height;
+        let vw, vh, vx = 0, vy = 0;
+        if (canA > vidA) { 
+          vh = canvas.width / vidA; 
+          vy = (canvas.height - vh) / 2; 
+          vw = canvas.width; 
+        } else { 
+          vw = canvas.height * vidA; 
+          vx = (canvas.width - vw) / 2; 
+          vh = canvas.height; 
+        }
+        ctx.save();
+        ctx.scale(-1, 1); 
+        ctx.translate(-canvas.width, 0);
+        ctx.globalAlpha = 0.5;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
+        ctx.globalAlpha = 1;
+      }
+
+      ctx.fillStyle = 'rgba(8, 12, 20, 0.85)';
+      ctx.fillRect(state.gridX - state.blockW, state.gridY - state.blockH, 
+                   COLS * state.blockW + state.blockW * 2, 
+                   ROWS * state.blockH + state.blockH * 2);
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = 0; x <= COLS; x++) { 
+        ctx.moveTo(state.gridX + x * state.blockW, state.gridY); 
+        ctx.lineTo(state.gridX + x * state.blockW, state.gridY + ROWS * state.blockH); 
+      }
+      for (let y = 0; y <= ROWS; y++) { 
+        ctx.moveTo(state.gridX, state.gridY + y * state.blockH); 
+        ctx.lineTo(state.gridX + COLS * state.blockW, state.gridY + y * state.blockH); 
+      }
+      ctx.stroke();
+
+      for (let y = 0; y < ROWS; y++)
+        for (let x = 0; x < COLS; x++)
+          if (state.board[y][x]) drawBlock(x, y, state.board[y][x]);
+
+      if (state.status === 'playing' && state.current.type) {
+        let ghostY = state.current.y;
+        while (!Engine.collides(state.current.shape, state.current.x, ghostY + 1)) ghostY++;
+        if (ghostY !== state.current.y) {
+          for (let y = 0; y < state.current.shape.length; y++)
+            for (let x = 0; x < state.current.shape[0].length; x++)
+              if (state.current.shape[y][x]) 
+                drawBlock(state.current.x + x, ghostY + y, state.current.color, 0.25, true);
+        }
+      }
+
+      if (state.status === 'playing' && state.current.type) {
+        for (let y = 0; y < state.current.shape.length; y++)
+          for (let x = 0; x < state.current.shape[0].length; x++)
+            if (state.current.shape[y][x]) 
+              drawBlock(state.current.x + x, state.current.y + y, state.current.color);
+      }
+
+      // 🔥 X坐标镜像翻转：1 - rawX，使标点位置与镜像视频对齐
+      drawCursor(1 - hands.left.rawX, hands.left.rawY, 'L', hands.left.active, hands.left.isFist, hands.left.pinch);
+      drawCursor(1 - hands.right.rawX, hands.right.rawY, 'R', hands.right.active, hands.right.isFist, hands.right.pinch);
+      requestAnimationFrame(render);
+    }
+
+    // ================= GAME LOOP =================
+    const Game = {
+      async init() {
+        calculateLayout();
+        Engine.initBag();
+        Engine.spawn();
+        this.updateUI();
+        
+        Game.showOverlay('LOADING', 'Initializing camera and hand tracking...');
+        
+        await initMedia();
+        
+        state.status = 'playing';
+        state.lastFrameTime = performance.now();
+        state.dropTimer = 0;
+        state.dropIntervalTarget = BASE_DROP_INTERVAL / state.level;
+        
+        Game.showOverlay('', '', false);
+        requestAnimationFrame(this.loop.bind(this));
+      },
+      
+      loop(ts) {
+        let dt = ts - state.lastFrameTime;
+        state.lastFrameTime = ts;
+        dt = Math.min(dt, MAX_DT);
+        
+        if (state.status === 'playing') {
+          processHands();
+          state.dropTimer += dt;
+          if (state.dropTimer >= state.dropIntervalTarget) {
+            state.dropTimer = 0;
+            Engine.drop();
+          }
+        }
+        
+        render();
+        requestAnimationFrame(this.loop.bind(this));
+      },
+      
+      updateUI() {
+        document.getElementById('scoreVal').textContent = state.score.toLocaleString();
+        document.getElementById('levelVal').textContent = state.level;
+        document.getElementById('linesVal').textContent = state.lines;
+      },
+      
+      togglePause() {
+        if (state.status === 'gameover') { this.reset(); return; }
+        state.status = state.status === 'playing' ? 'paused' : 'playing';
+        if (state.status === 'playing') {
+          state.lastFrameTime = performance.now();
+          state.dropTimer = 0;
+        }
+        Game.showOverlay(
+          state.status === 'playing' ? '' : 'PAUSED', 
+          state.status === 'paused' ? 'Press Space/P or Click to Resume' : '',
+          state.status !== 'playing'
+        );
+      },
+      
+      setGameOver() {
+        state.status = 'gameover';
+        Game.showOverlay('GAME OVER', `Score: ${state.score.toLocaleString()} | Lines: ${state.lines}`);
+        document.getElementById('actionBtn').textContent = 'PLAY AGAIN';
+      },
+      
+      reset() {
+        state.board = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+        state.score = 0; state.level = 1; state.lines = 0;
+        state.bag = []; state.nextType = null;
+        state.lastRotateTime = 0;
+        state.dropTimer = 0;
+        this.updateUI();
+        Engine.initBag();
+        Engine.spawn();
+        state.status = 'playing';
+        state.lastFrameTime = performance.now();
+        state.dropIntervalTarget = BASE_DROP_INTERVAL;
+        Game.showOverlay('', '', false);
+      },
+      
+      showOverlay(title, sub, show = true) {
+        const el = document.getElementById('overlay');
+        el.style.display = show ? 'flex' : 'none';
+        if (show) {
+          document.getElementById('msgTitle').textContent = title;
+          document.getElementById('msgSub').textContent = sub;
+        }
+      }
+    };
+
+    window.Game = Game;
+    
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => Game.init());
+    } else {
+      Game.init();
+    }
+  </script>
+</body>
+</html>

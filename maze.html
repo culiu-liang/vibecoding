@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Maze Race: Human vs AI (Slower & Harder)</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.4.0/p5.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            background-color: #0a0a0a;
+            color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        #scoreBoard {
+            font-size: 22px;
+            margin: 10px 0;
+            font-weight: bold;
+        }
+        #resetBtn {
+            margin: 10px 0;
+            padding: 10px 24px;
+            font-size: 18px;
+            background: #333;
+            color: #ffcc00;
+            border: 2px solid #555;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        #resetBtn:hover {
+            background: #444;
+            transform: scale(1.05);
+        }
+        #status {
+            margin: 8px 0;
+            font-size: 18px;
+            min-height: 26px;
+            color: #aaa;
+        }
+    </style>
+</head>
+<body>
+    <div id="scoreBoard">You: <span id="playerScore">0</span> | AI: <span id="aiScore">0</span></div>
+    <div id="status">Race to the goal! (Hold WASD or arrow keys)</div>
+    <button id="resetBtn">Reset Maze</button>
+
+    <script>
+        // ===== 配置 =====
+        const CELL_SIZE = 28;
+        const MAZE_WIDTH = 21;
+        const MAZE_HEIGHT = 21;
+        const CANVAS_WIDTH = MAZE_WIDTH * CELL_SIZE * 2;
+        const CANVAS_HEIGHT = MAZE_HEIGHT * CELL_SIZE;
+
+        // 比分（持久化）
+        let playerScore = 0;
+        let aiScore = 0;
+
+        // 游戏状态
+        let playerX = 1, playerY = 1;
+        let aiX = 1, aiY = 1;
+        const goalX = MAZE_WIDTH - 2;
+        const goalY = MAZE_HEIGHT - 2;
+        let playerWon = false;
+        let aiWon = false;
+        let gameActive = true;
+
+        // 迷宫
+        let playerMaze = [];
+        let aiMaze = [];
+
+        // AI 路径
+        let aiPath = [];
+        let aiPathIndex = 0;
+
+        // 按键状态
+        let keys = { up: false, down: false, left: false, right: false };
+
+        // 移动节流（防止长按过快）
+        let lastPlayerMoveFrame = 0;
+        const PLAYER_MOVE_DELAY = 10; // 每10帧最多移动一次（~6次/秒）
+        const AI_MOVE_DELAY = 12;     // AI 更慢一点
+
+        // ===== p5.js 设置 =====
+        function setup() {
+            createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
+            resetGame();
+            document.getElementById('resetBtn').addEventListener('click', resetGame);
+            updateScoreDisplay();
+        }
+
+        function draw() {
+            background(20);
+
+            // 分隔线
+            stroke(80);
+            line(width / 2, 0, width / 2, height);
+
+            // 绘制迷宫
+            drawMaze(playerMaze, 0, playerX, playerY, color(255, 50, 50), "YOU");
+            drawMaze(aiMaze, width / 2, aiX, aiY, color(50, 150, 255), "AI");
+
+            // === 玩家移动（带节流）===
+            if (gameActive && !playerWon) {
+                // 检查是否到了可移动的帧
+                if (frameCount - lastPlayerMoveFrame >= PLAYER_MOVE_DELAY) {
+                    let nextX = playerX;
+                    let nextY = playerY;
+                    let moved = false;
+
+                    if (keys.up) { nextY--; moved = true; }
+                    if (keys.down) { nextY++; moved = true; }
+                    if (keys.left) { nextX--; moved = true; }
+                    if (keys.right) { nextX++; moved = true; }
+
+                    if (moved && 
+                        nextX >= 0 && nextX < MAZE_WIDTH && 
+                        nextY >= 0 && nextY < MAZE_HEIGHT && 
+                        playerMaze[nextY][nextX] === 0) {
+                        playerX = nextX;
+                        playerY = nextY;
+                        lastPlayerMoveFrame = frameCount; // 记录移动时间
+                    }
+                }
+
+                // 检查胜利
+                if (playerX === goalX && playerY === goalY) {
+                    playerWon = true;
+                    gameActive = false;
+                    playerScore++;
+                    updateScoreDisplay();
+                    document.getElementById('status').textContent = "You Win! Amazing!";
+                }
+            }
+
+            // === AI 移动（更慢）===
+            if (gameActive && !aiWon && aiPath.length > 0) {
+                if (frameCount % AI_MOVE_DELAY === 0) {
+                    if (aiPathIndex < aiPath.length) {
+                        aiX = aiPath[aiPathIndex].x;
+                        aiY = aiPath[aiPathIndex].y;
+                        aiPathIndex++;
+                        if (aiX === goalX && aiY === goalY) {
+                            aiWon = true;
+                            gameActive = false;
+                            aiScore++;
+                            updateScoreDisplay();
+                            document.getElementById('status').textContent = "AI Wins! Try again?";
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===== 按键控制 =====
+        function keyPressed() {
+            if (!gameActive) return;
+            if (keyCode === UP_ARROW || key === 'w' || key === 'W') keys.up = true;
+            if (keyCode === DOWN_ARROW || key === 's' || key === 'S') keys.down = true;
+            if (keyCode === LEFT_ARROW || key === 'a' || key === 'A') keys.left = true;
+            if (keyCode === RIGHT_ARROW || key === 'd' || key === 'D') keys.right = true;
+            return false;
+        }
+
+        function keyReleased() {
+            if (keyCode === UP_ARROW || key === 'w' || key === 'W') keys.up = false;
+            if (keyCode === DOWN_ARROW || key === 's' || key === 'S') keys.down = false;
+            if (keyCode === LEFT_ARROW || key === 'a' || key === 'A') keys.left = false;
+            if (keyCode === RIGHT_ARROW || key === 'd' || key === 'D') keys.right = false;
+        }
+
+        // ===== 绘图函数 =====
+        function drawMaze(maze, offsetX, x, y, playerColor, label) {
+            for (let row = 0; row < MAZE_HEIGHT; row++) {
+                for (let col = 0; col < MAZE_WIDTH; col++) {
+                    if (maze[row][col] === 1) {
+                        fill(60);
+                        noStroke();
+                        rect(offsetX + col * CELL_SIZE, row * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+                    }
+                }
+            }
+
+            fill(0, 220, 0);
+            rect(offsetX + goalX * CELL_SIZE, goalY * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+
+            fill(playerColor);
+            noStroke();
+            ellipse(
+                offsetX + x * CELL_SIZE + CELL_SIZE / 2,
+                y * CELL_SIZE + CELL_SIZE / 2,
+                CELL_SIZE * 0.75
+            );
+
+            fill(220);
+            textAlign(CENTER, TOP);
+            textSize(14);
+            text(label, offsetX + MAZE_WIDTH * CELL_SIZE / 2, 5);
+        }
+
+        // ===== 重置游戏 =====
+        function resetGame() {
+            playerX = 1; playerY = 1;
+            aiX = 1; aiY = 1;
+            playerWon = false;
+            aiWon = false;
+            gameActive = true;
+            aiPath = [];
+            aiPathIndex = 0;
+            keys = { up: false, down: false, left: false, right: false };
+            lastPlayerMoveFrame = 0;
+            document.getElementById('status').textContent = "Race to the goal! (Hold WASD or arrow keys)";
+
+            playerMaze = generateHardMaze();
+            aiMaze = generateHardMaze();
+            aiPath = findPath(aiMaze, { x: 1, y: 1 }, { x: goalX, y: goalY });
+        }
+
+        // ===== 生成带误导路径的迷宫 =====
+        function generateHardMaze() {
+            let grid = Array(MAZE_HEIGHT).fill().map(() => Array(MAZE_WIDTH).fill(1));
+            const stack = [{ x: 1, y: 1 }];
+            grid[1][1] = 0;
+
+            while (stack.length > 0) {
+                const current = stack[stack.length - 1];
+                const neighbors = getNeighbors(grid, current.x, current.y);
+                if (neighbors.length > 0) {
+                    const next = random(neighbors);
+                    const wallX = current.x + (next.x - current.x) / 2;
+                    const wallY = current.y + (next.y - current.y) / 2;
+                    grid[wallY][wallX] = 0;
+                    grid[next.y][next.x] = 0;
+                    stack.push(next);
+                } else {
+                    stack.pop();
+                }
+            }
+
+            // 添加误导路径
+            const totalWalls = [];
+            for (let y = 1; y < MAZE_HEIGHT - 1; y++) {
+                for (let x = 1; x < MAZE_WIDTH - 1; x++) {
+                    if (grid[y][x] === 1) {
+                        const adj = [
+                            grid[y-1][x],
+                            grid[y+1][x],
+                            grid[y][x-1],
+                            grid[y][x+1]
+                        ].filter(v => v === 0).length;
+                        if (adj >= 2) {
+                            totalWalls.push({x, y});
+                        }
+                    }
+                }
+            }
+
+            const wallsToOpen = Math.floor(totalWalls.length * 0.15);
+            for (let i = 0; i < wallsToOpen; i++) {
+                const wall = random(totalWalls);
+                grid[wall.y][wall.x] = 0;
+            }
+
+            grid[1][1] = 0;
+            grid[goalY][goalX] = 0;
+            return grid;
+        }
+
+        function getNeighbors(grid, x, y) {
+            const neighbors = [];
+            const dirs = [[0, -2], [2, 0], [0, 2], [-2, 0]];
+            for (const [dx, dy] of dirs) {
+                const nx = x + dx;
+                const ny = y + dy;
+                if (nx > 0 && nx < MAZE_WIDTH - 1 && ny > 0 && ny < MAZE_HEIGHT - 1 && grid[ny][nx] === 1) {
+                    neighbors.push({ x: nx, y: ny });
+                }
+            }
+            return neighbors;
+        }
+
+        // ===== BFS 路径查找 =====
+        function findPath(maze, start, goal) {
+            const queue = [{ ...start, path: [start] }];
+            const visited = new Set([`${start.x},${start.y}`]);
+
+            while (queue.length > 0) {
+                const { x, y, path } = queue.shift();
+                if (x === goal.x && y === goal.y) return path;
+
+                const dirs = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+                for (const [dx, dy] of dirs) {
+                    const nx = x + dx;
+                    const ny = y + dy;
+                    const key = `${nx},${ny}`;
+                    if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT &&
+                        maze[ny][nx] === 0 && !visited.has(key)) {
+                        visited.add(key);
+                        queue.push({ x: nx, y: ny, path: [...path, { x: nx, y: ny }] });
+                    }
+                }
+            }
+            return [];
+        }
+
+        // ===== 更新比分显示 =====
+        function updateScoreDisplay() {
+            document.getElementById('playerScore').textContent = playerScore;
+            document.getElementById('aiScore').textContent = aiScore;
+        }
+    </script>
+</body>
+</html>
